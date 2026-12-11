@@ -2363,3 +2363,108 @@ export interface AnnualReport {
   traffic: AnnualTrafficStats;
   rhythm: AnnualRhythmStats;
 }
+
+export interface VulnIntelConfig {
+  enabled: boolean;
+  nvd_api_key: string;
+  nvd_key_set: boolean;
+  github_token: string;
+  github_token_set: boolean;
+  proxy: string;
+  poc_enabled: boolean;
+  backfill_days: number;
+  max_runtime_minutes: number;
+  maintenance_proxy: string;
+}
+
+export interface VulnIntelConfigPatch {
+  enabled?: boolean;
+  nvd_api_key?: string;
+  github_token?: string;
+  proxy?: string;
+  poc_enabled?: boolean;
+  backfill_days?: number;
+  max_runtime_minutes?: number;
+}
+
+export interface VulnIntelSource {
+  source: string;
+  last_sync_at?: string;
+  cursor: string;
+  total_synced: number;
+  last_error: string;
+  enabled: boolean;
+  error_hint?: string;
+  ok?: boolean;
+}
+
+export interface VulnIntelStatus {
+  enabled: boolean;
+  nuclei_templates_dir: string;
+  sources: VulnIntelSource[];
+  counts: { cves: number; kev: number; pocs: number };
+  config?: VulnIntelConfig;
+  sync_running?: boolean;
+  sync_started_at?: number;
+  /** 当前轮阶段描述（「漏洞情报同步中（CVE / KEV / GHSA / PoC）」等；空 = 未在跑）。 */
+  sync_phase?: string;
+  next_tick_hint?: string;
+  nuclei?: {
+    dir: string;
+    exists: boolean;
+    is_git: boolean;
+    templates: number;
+    updated_at?: string;
+    hint: string;
+  };
+}
+
+export interface ListenerSession {
+  id: string;
+  remote: string;
+  connected_at: string;
+  last_active: string;
+  bytes_in: number;
+  /** 捕获的前 64KB（UTF-8 容错解码）——反弹 shell 初始输出 / OOB 请求行 / banner。 */
+  preview: string;
+  open: boolean;
+}
+
+export interface ListenerView {
+  name: string;
+  port: number;
+  started_at: string;
+  sessions: ListenerSession[];
+}
+
+export interface ListenerStartResp {
+  name: string;
+  port: number;
+  started_at: string;
+  connect_back: ConnectBack;
+}
+
+export interface C2Config {
+  mode: "direct" | "ssh" | "manual" | string;
+  host: string;
+  ssh: string;
+  key: string;
+  iface: string;
+  has_pass: boolean;
+}
+
+export interface C2ConfigPatch {
+  mode?: string;
+  host?: string;
+  ssh?: string;
+  password?: string;
+  key?: string;
+  iface?: string;
+}
+
+export interface ConnectBack {
+  mode: "direct" | "ssh" | "manual" | string;
+  lhost: string;
+  lport: number;
+  via?: string;
+}

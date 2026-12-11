@@ -91,6 +91,8 @@ export const sidebarItems: NavGroup[] = [
       { id: "agents", title: "Agent", url: "/system/agents", icon: Bot },
       { id: "mcp", title: "MCP", url: "/system/mcp", icon: Plug },
       { id: "skills", title: "Skill", url: "/system/skills", icon: Sparkles },
+      { id: "vulnintel", title: "CVE语料", url: "/system/vulnintel", icon: ShieldAlert },
+      { id: "c2", title: "C2/监听", url: "/system/c2", icon: Radio },
       { id: "tools", title: "工具", url: "/system/tools", icon: Wrench },
       { id: "notify", title: "通知推送", url: "/system/notify", icon: BellRing },
       { id: "intercept", title: "拦截规则", url: "/system/intercept", icon: ShieldAlert },

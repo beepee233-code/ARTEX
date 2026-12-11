@@ -23,6 +23,7 @@ import (
 	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/artex/internal/sandbox"
 	"github.com/Autumn-27/artex/traffic"
+	"github.com/Autumn-27/artex/vulnintel"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
@@ -279,6 +280,15 @@ type Manager struct {
 	pg          *pgdb.DB
 	assets      *pgdb.AssetStore
 	traffic     *traffic.Traffic       // process-wide recording proxy (may be nil)
+	vulnintel   *vulnintel.Store       // public CVE/KEV intel store
+	nucleiDir   string                 // local nuclei-templates checkout
+	vulnSyncMu        sync.Mutex
+	vulnSyncRunning   atomic.Bool
+	vulnSyncStartedAt atomic.Int64
+	vulnSyncCancel    atomic.Value // context.CancelFunc
+	vulnSyncPhase     atomic.Value // string
+	vulnFastLaneMu    sync.Mutex
+
 	enrich      *enrich.Engine         // engine-side asset auto-completion (DNS/HTTP)
 	interceptor *intercept.Interceptor // user-configured tool-call interception rules
 
@@ -345,6 +355,8 @@ const (
 	settingTavilyKey           = "tavily_search_api_key"
 	settingDeepSeekSearchKey   = "deepseek_search_api_key"
 	settingWebSearchProxy      = "web_search_proxy"
+	settingVulnIntelOn         = "vulnintel_enabled"
+	settingNvdApiKey           = "nvd_api_key"
 	// settingGlobalProxy is the global egress proxy for all target traffic
 	// (http/https/socks5). Empty = direct. Distinct from web_search_proxy (which
 	// only routes the search backend) and the per-profile LLM proxy.
@@ -646,6 +658,14 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 		log.Printf("[llmusage] create table: %v", err)
 	}
 	m := &Manager{dir: dir, pg: pg, assets: pg.Assets(), tasks: map[string]*Task{}, interceptor: intercept.New(pg)}
+	m.vulnintel = vulnintel.New(pg)
+	m.nucleiDir = vulnintel.TemplatesDir(dir)
+	agent.SetVulnIntelStore(m.vulnintel)
+	agent.SetNucleiTemplatesDir(m.nucleiDir)
+	if pg.GetBool(settingVulnIntelOn, true) {
+		go m.runVulnIntelSync()
+		go m.runVulnIntelFastLane()
+	}
 	if fp, ferr := newDynamicForwardProxy(func() string { return m.GlobalProxy() }); ferr == nil {
 		m.forwardProxy = fp
 		// An empty runtime route means direct egress, even when the persisted
@@ -1113,11 +1133,49 @@ func (m *Manager) ProxyCACert() string {
 	return m.traffic.CACertPath()
 }
 
+// runVulnIntelSync drives the periodic CVE/KEV sync. One pass per cycle; the
+// per-run ceiling bounds each pass and the cursor resumes where it stopped.
+func (m *Manager) runVulnIntelSync() {
+	time.Sleep(90 * time.Second)
+	for {
+		if !m.pg.GetBool(settingVulnIntelOn, true) {
+			log.Printf("[vulnintel] 同步已关闭，进入待机（仍刷新 nuclei 模板树）")
+			if m.vulnSyncMu.TryLock() {
+				m.refreshNucleiTemplates(m.vulnIntelProxy())
+				m.vulnSyncMu.Unlock()
+			}
+		} else {
+			ctx, cancel := context.WithTimeout(context.Background(), 45*time.Minute)
+			if err := m.runVulnIntelPass(ctx); err != nil {
+				log.Printf("[vulnintel] 本轮跳过: %v", err)
+			}
+			cancel()
+		}
+		time.Sleep(defaultVulnIntelInterval)
+	}
+}
+
 // GlobalProxy returns the configured global egress proxy URL (empty = direct).
 func (m *Manager) GlobalProxy() string {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return m.globalProxy
+}
+
+
+// maintenanceProxy resolves the egress proxy for maintenance traffic (CVE/KEV sync,
+// nuclei templates, self-update): global proxy -> web-search proxy -> direct.
+func (m *Manager) maintenanceProxy() string {
+	if m == nil || m.pg == nil {
+		return ""
+	}
+	if p := m.GlobalProxy(); p != "" {
+		return p
+	}
+	if v, ok, _ := m.pg.GetSetting(settingWebSearchProxy); ok {
+		return strings.TrimSpace(v)
+	}
+	return ""
 }
 
 // SetGlobalProxy validates, persists and applies the global egress proxy

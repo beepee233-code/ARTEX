@@ -25,6 +25,7 @@ import (
 	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/artex/intercept/jev"
 	"github.com/Autumn-27/artex/internal/sandbox"
+	"github.com/Autumn-27/artex/listener"
 	"github.com/Autumn-27/artex/llmpool"
 	"github.com/Autumn-27/artex/llmrec"
 	"github.com/Autumn-27/artex/report"
@@ -56,6 +57,8 @@ type Server struct {
 	basicAuth basicAuthGate
 
 	// mcpStoreOverride replaces the PostgreSQL-backed MCP server store in tests.
+	listeners *listener.Manager
+
 	mcpStoreOverride mcpStore
 	// mcpCreateMu serializes MCP task creation so a token's quota check and the
 	// creation it guards cannot interleave with another request on the same token.
@@ -187,6 +190,8 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		profChatAgents: map[int64]*agent.ChatAgent{},
 		provByProfile:  map[int64]*provEntry{}, llmHealth: newLLMHealthRegistry(m.pg),
 		taskAgents: map[string]*taskAgentBundle{}, archiveWake: make(chan struct{}, 1), credentialWake: make(chan struct{}, 1)}
+	s.listeners = listener.NewManager()
+	agent.SetListenerManager(s.listeners)
 	m.SetTaskControlMutex(&s.concMu)
 	s.initSideQuestions()
 	if m.pg != nil {
@@ -832,6 +837,16 @@ func (s *Server) Handler() http.Handler {
 
 	mux.HandleFunc("GET /api/health", s.health)
 	mux.HandleFunc("GET /api/version", s.version)
+	mux.HandleFunc("GET /api/vulnintel/status", s.vulnintelStatus)
+	mux.HandleFunc("PUT /api/vulnintel/config", s.vulnintelSaveConfig)
+	mux.HandleFunc("POST /api/vulnintel/sync", s.vulnintelSyncNow)
+	mux.HandleFunc("POST /api/vulnintel/sync/cancel", s.vulnintelSyncCancel)
+	mux.HandleFunc("POST /api/vulnintel/probe", s.vulnintelProbe)
+	mux.HandleFunc("GET /api/listeners", s.listenerList)
+	mux.HandleFunc("POST /api/listeners", s.listenerStart)
+	mux.HandleFunc("GET /api/listeners/{name}", s.listenerSessions)
+	mux.HandleFunc("POST /api/listeners/{name}/stop", s.listenerStop)
+	mux.HandleFunc("POST /api/listeners/{name}/auth-token", s.listenerAuthToken)
 	mux.HandleFunc("GET /api/stats", s.stats)
 	mux.HandleFunc("GET /api/system/metrics", s.systemMetrics)
 	mux.HandleFunc("GET /api/logs", s.getLogs)

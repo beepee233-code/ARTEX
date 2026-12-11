@@ -1,3 +1,4 @@
+import type { C2Config, C2ConfigPatch, ListenerSession, ListenerStartResp, ListenerView, VulnIntelConfigPatch, VulnIntelStatus } from "@/lib/types";
 // Real backend client. /api/* is proxied to the Go backend (next.config rewrites).
 // Returns the domain types in lib/types.ts. Shapes match the backend handlers;
 // a few fields the backend serializes differently (e.g. created_at as a unix int)
@@ -2105,4 +2106,36 @@ export const api = {
     get<AnnualReport>(`/reports/annual?year=${year}${refresh ? "&refresh=1" : ""}`),
   markAnnualReportSeen: (year = 2026) =>
     post<{ ok: boolean; year: number; seen: boolean }>("/reports/annual/seen", { year }),
+
+  vulnintelStatus: () => get<VulnIntelStatus>(`/vulnintel/status`),
+  vulnintelSaveConfig: (payload: VulnIntelConfigPatch) => put<{ ok: boolean }>(`/vulnintel/config`, payload),
+  vulnintelSyncNow: () => post<{ accepted: boolean }>(`/vulnintel/sync`, {}),
+  vulnintelSyncCancel: () => post<{ cancelling: boolean }>(`/vulnintel/sync/cancel`, {}),
+  vulnintelProbe: (payload?: { proxy?: string }) =>
+    post<{
+      proxy: string;
+      effective: boolean;
+      results: {
+        source: string;
+        target: string;
+        ok: boolean;
+        status: number;
+        latency_ms: number;
+        error?: string;
+        hint?: string;
+      }[];
+    }>(`/vulnintel/probe`, payload ?? {}),
+  listenerAuthToken: (name: string, token?: string, clear?: boolean) =>
+    post<{ name: string; token: string; auth_required: boolean }>(`/listeners/${name}/auth-token`, {
+      token: token ?? "",
+      clear: clear ?? false,
+    }),
+  c2Config: () => get<C2Config>(`/c2/config`),
+  saveC2Config: (patch: C2ConfigPatch) => put<C2Config>(`/c2/config`, patch),
+  listeners: () => get<{ listeners: ListenerView[] }>(`/listeners`),
+  startListener: (name: string, port: number) => post<ListenerStartResp>(`/listeners`, { name, port }),
+  stopListener: (name: string) =>
+    post<{ stopped: string; sessions: ListenerSession[] }>(`/listeners/${encodeURIComponent(name)}/stop`),
+  listenerSessions: (name: string) =>
+    get<{ name: string; sessions: ListenerSession[] }>(`/listeners/${encodeURIComponent(name)}`),
 };
