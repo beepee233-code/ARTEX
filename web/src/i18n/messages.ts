@@ -68,6 +68,8 @@ export const messages = {
   "nav.proxy": ["代理与出口", "Proxy & Egress"],
   "nav.logs": ["日志", "Logs"],
   "nav.settings": ["系统配置", "Settings"],
+  "nav.vulnintel": ["漏洞情报", "Vulnerability intel"],
+  "nav.c2": ["监视器/C2", "Listener / C2"],
   "search.placeholder": ["搜索页面与功能…", "Search pages and features…"],
   "search.empty": ["没有匹配结果", "No results found"],
   "account.changePassword": ["修改密码", "Change password"],
