@@ -1,0 +1,4 @@
+FROM ruoji6/artex:v0.3.39
+RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates && rm -rf /var/lib/apt/lists/*
+COPY dist/arm64/artex /app/artex
+RUN chmod +x /app/artex
