@@ -85,6 +85,8 @@ type Task struct {
 	Store                *pgdb.ExplorationStore `json:"-"`
 	Guard                *guard.Guard           `json:"-"`
 	notify               chan struct{}
+	workerNotify         chan struct{}
+	workerNotifyMu       sync.Mutex
 	lifecycleMu          sync.RWMutex
 	llmMu                sync.RWMutex
 
@@ -276,12 +278,12 @@ type DeleteTaskResult struct {
 // Manager owns the PostgreSQL data source (asset graph + every task's exploration
 // graph + config) and the in-memory set of task handles.
 type Manager struct {
-	dir         string
-	pg          *pgdb.DB
-	assets      *pgdb.AssetStore
-	traffic     *traffic.Traffic       // process-wide recording proxy (may be nil)
-	vulnintel   *vulnintel.Store       // public CVE/KEV intel store
-	nucleiDir   string                 // local nuclei-templates checkout
+	dir               string
+	pg                *pgdb.DB
+	assets            *pgdb.AssetStore
+	traffic           *traffic.Traffic // process-wide recording proxy (may be nil)
+	vulnintel         *vulnintel.Store // public CVE/KEV intel store
+	nucleiDir         string           // local nuclei-templates checkout
 	vulnSyncMu        sync.Mutex
 	vulnSyncRunning   atomic.Bool
 	vulnSyncStartedAt atomic.Int64
@@ -1162,7 +1164,6 @@ func (m *Manager) GlobalProxy() string {
 	return m.globalProxy
 }
 
-
 // maintenanceProxy resolves the egress proxy for maintenance traffic (CVE/KEV sync,
 // nuclei templates, self-update): global proxy -> web-search proxy -> direct.
 func (m *Manager) maintenanceProxy() string {
@@ -1280,7 +1281,7 @@ func taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore, ic *intercept.Inter
 		CoverageEnabled: pt.CoverageEnabled, ShareGlobalAssets: pt.ShareGlobalAssets, WorkerCount: pt.WorkerCount,
 		FirstRunAt: unixOrZero(pt.FirstRunAt), DeadlineAt: unixOrZero(pt.DeadlineAt),
 		ActiveRunSeconds: pt.ActiveRunSeconds, RunSegmentStartedAt: unixOrZero(pt.RunSegmentStartedAt),
-		Store: store, Guard: guard.NewWithInterceptor(ic), notify: make(chan struct{}, 1),
+		Store: store, Guard: guard.NewWithInterceptor(ic), notify: make(chan struct{}, 1), workerNotify: make(chan struct{}),
 	}
 }
 
@@ -2121,6 +2122,7 @@ func (m *Manager) SetTaskStatusGuardedReason(id, status, reason string) (won boo
 	}
 	return true, nil
 }
+
 // SetTaskStatus persists a task's lifecycle status (e.g. "done") and reflects it
 // on the in-memory handle so the derived DTO status shows it without a reload.
 func (m *Manager) SetTaskStatus(id, status string) error {
@@ -2173,6 +2175,7 @@ func (m *Manager) SetTaskStatus(id, status string) error {
 	}
 	return nil
 }
+
 // DeleteTask removes a task and optionally its related global data. Traffic has
 // no task-id column, so related exchanges are resolved by exact hosts from the
 // task's asset rows. Files are staged before the database operation; traffic is
@@ -2492,13 +2495,38 @@ func (m *Manager) List() []*Task {
 	return out
 }
 
-// Notify signals that the asset/exploration graph changed (debounced consumer
-// wakes the planner). Non-blocking.
+// workerWakeChannel returns the current broadcast channel. Each notification
+// closes the current channel and installs a fresh one, so every worker waiting on
+// the old channel wakes up and can compete for the newly-created intents.
+func (t *Task) workerWakeChannel() <-chan struct{} {
+	t.workerNotifyMu.Lock()
+	defer t.workerNotifyMu.Unlock()
+	if t.workerNotify == nil {
+		t.workerNotify = make(chan struct{})
+	}
+	return t.workerNotify
+}
+
+func (t *Task) notifyWorkers() {
+	t.workerNotifyMu.Lock()
+	if t.workerNotify == nil {
+		t.workerNotify = make(chan struct{})
+	}
+	old := t.workerNotify
+	t.workerNotify = make(chan struct{})
+	close(old)
+	t.workerNotifyMu.Unlock()
+}
+
+// Notify signals that the asset/exploration graph changed. Planner receives a
+// coalesced edge-triggered wakeup. Workers receive a broadcast wakeup so all idle
+// slots can race through PostgreSQL SKIP LOCKED immediately.
 func (t *Task) Notify() {
 	select {
 	case t.notify <- struct{}{}:
 	default:
 	}
+	t.notifyWorkers()
 }
 
 // NotifyDone is Notify plus a hint: a worker just finished intentID and that is

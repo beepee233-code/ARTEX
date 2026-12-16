@@ -1,8 +1,12 @@
 package db
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"sync"
 	"testing"
+	"time"
 )
 
 func TestExplorationFlow(t *testing.T) {
@@ -292,5 +296,137 @@ func TestNodesPageQueryMatchesID(t *testing.T) {
 		t.Fatal(err)
 	} else if total != 0 || len(nodes) != 0 {
 		t.Fatalf("non-existent id: total=%d nodes=%+v, want empty", total, nodes)
+	}
+}
+
+func TestClaimNextIntentReturnsHighestPriorityAndSkipsClaimed(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		t.Skipf("postgres unavailable (%v) — skipping", err)
+	}
+	defer d.Close()
+
+	expID, err := d.CreateExploration("claim next", "parallel claim")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Exec(`DELETE FROM explorations WHERE id=$1`, expID)
+	es := d.Exploration(expID)
+	low, err := es.AddIntent(map[string]any{"summary": "low"}, 1, nil, "planner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	high, err := es.AddIntent(map[string]any{"summary": "high"}, 10, nil, "planner")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	first, err := es.ClaimNextIntent("work#1")
+	if err != nil || first == nil || first.ID != high || first.State != "running" || first.Owner != "work#1" {
+		t.Fatalf("first claim=%+v err=%v, want high priority running intent", first, err)
+	}
+	second, err := es.ClaimNextIntent("work#2")
+	if err != nil || second == nil || second.ID != low || second.State != "running" || second.Owner != "work#2" {
+		t.Fatalf("second claim=%+v err=%v, want remaining intent", second, err)
+	}
+	third, err := es.ClaimNextIntent("work#3")
+	if err != nil || third != nil {
+		t.Fatalf("empty claim=%+v err=%v, want nil", third, err)
+	}
+}
+
+func TestClaimNextIntentConcurrentWorkers(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		t.Skipf("postgres unavailable: %v", err)
+	}
+	defer d.Close()
+	expID, err := d.CreateExploration("concurrent claims", "each intent is claimed once")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Exec(`DELETE FROM explorations WHERE id=$1`, expID)
+	es := d.Exploration(expID)
+	const total = 32
+	for range total {
+		if _, err := es.AddIntent(map[string]any{"summary": "fixture"}, 1, nil, "planner"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	start := make(chan struct{})
+	nodes := make(chan *Node, total)
+	errs := make(chan error, 8)
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Go(func() {
+			<-start
+			owner := fmt.Sprintf("work#%d", i+1)
+			for {
+				node, err := es.ClaimNextIntentContext(ctx, owner)
+				if err != nil {
+					errs <- err
+					return
+				}
+				if node == nil {
+					return
+				}
+				if node.State != "running" || node.Owner != owner {
+					errs <- fmt.Errorf("claim has state %q owner %q, want running/%s", node.State, node.Owner, owner)
+					return
+				}
+				select {
+				case nodes <- node:
+				case <-ctx.Done():
+					errs <- ctx.Err()
+					return
+				}
+			}
+		})
+	}
+	close(start)
+	wg.Wait()
+	close(nodes)
+	close(errs)
+	for err := range errs {
+		t.Error(err)
+	}
+	seen := make(map[int64]bool)
+	for node := range nodes {
+		if seen[node.ID] {
+			t.Errorf("intent %d was claimed twice", node.ID)
+		}
+		seen[node.ID] = true
+	}
+	if len(seen) != total {
+		t.Fatalf("claimed %d distinct intents, want %d", len(seen), total)
+	}
+}
+
+func TestClaimNextIntentCancelledContext(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		t.Skipf("postgres unavailable: %v", err)
+	}
+	defer d.Close()
+	expID, err := d.CreateExploration("cancelled claim", "preserve queued intent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Exec(`DELETE FROM explorations WHERE id=$1`, expID)
+	es := d.Exploration(expID)
+	id, err := es.AddIntent(map[string]any{"summary": "fixture"}, 1, nil, "planner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if node, err := es.ClaimNextIntentContext(ctx, "retired"); node != nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled claim returned node=%+v err=%v", node, err)
+	}
+	node, err := es.GetNode(id)
+	if err != nil || node == nil || node.State != "open" {
+		t.Fatalf("cancelled claim changed queued intent: node=%+v err=%v", node, err)
 	}
 }

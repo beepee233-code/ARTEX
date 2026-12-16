@@ -323,6 +323,7 @@ func (e *Engine) StopTask(taskID string) {
 	e.deleting.Delete(taskID)
 	e.deleteMu.Unlock()
 }
+
 // cancelExec cancels a task's current per-task exec context (any in-flight
 // planner.Plan / worker.Execute), if present. Shared by Pause and the settle
 // sequence's hard-drain backstop.
@@ -354,6 +355,7 @@ func (e *Engine) Resume(t *Task) {
 	e.paused.Delete(t.ID)
 	t.Notify()
 }
+
 // execContextFor returns a live per-task context derived from parent, recreating
 // it if a prior pause cancelled it.
 func (e *Engine) execContextFor(parent context.Context, taskID string) context.Context {
@@ -959,6 +961,11 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 				e.proxyFailure(t.ID, errors.New(r.Detail+" "+r.Summary))
 			}
 			e.emitActivity(t, r)
+			if r.Kind == "tool_result" && r.Tool == "add_intent" {
+				// Wake workers as soon as a planner tool batch finishes, including
+				// batches with partial success, without triggering another planner round.
+				t.notifyWorkers()
+			}
 		}
 		ectx := e.clockCtx(e.execContextFor(ctx, t.ID), t, false) // cancellable by Pause; 带任务 deadline
 		if ectx.Err() != nil || e.IsDeleting(t.ID) {
@@ -1016,12 +1023,32 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 func (e *Engine) workerLoop(ctx context.Context, t *Task, slot WorkerSlot, control *workerSlotRuntime) {
 	name := slot.Name
 	idleCtx := control.idleCtx
+	// Worker notifications are broadcast. The slow ticker remains a readiness/configuration
+	// safety net for providers that become available without a graph write.
+	readiness := time.NewTicker(1500 * time.Millisecond)
+	defer readiness.Stop()
 	for {
+		// Subscribe before checking state or querying, so a concurrent Notify
+		// remains observable when this iteration eventually waits.
+		wake := t.workerWakeChannel()
 		select {
 		case <-idleCtx.Done():
 			return
 		default:
 		}
+		if e.IsDeleting(t.ID) {
+			return
+		}
+		if e.IsPaused(t.ID) || e.isSettling(t.ID) || isTerminalStatus(e.m.TaskStatus(t.ID)) {
+			select {
+			case <-idleCtx.Done():
+				return
+			case <-wake:
+			case <-readiness.C:
+			}
+			continue
+		}
+
 		var worker *agent.Worker
 		var resolveErr error
 		if slot.ProfileID > 0 {
@@ -1034,57 +1061,42 @@ func (e *Engine) workerLoop(ctx context.Context, t *Task, slot WorkerSlot, contr
 				}
 			}
 			e.reportSlotAvailability(t, slot, resolveErr)
-			if resolveErr != nil {
-				worker = nil
-			}
 		} else {
 			_, worker = e.snapshotFor(t)
 		}
-		if worker == nil {
-			if sleepCtx(idleCtx, 1500*time.Millisecond) {
+		if resolveErr != nil || worker == nil {
+			select {
+			case <-idleCtx.Done():
 				return
+			case <-wake:
+			case <-readiness.C:
 			}
 			continue
 		}
-		if e.IsPaused(t.ID) {
-			if sleepCtx(idleCtx, 1000*time.Millisecond) {
-				return
-			}
-			continue // user-paused: don't claim/execute intents
-		}
-		if e.IsDeleting(t.ID) {
-			return
-		}
-		if e.isSettling(t.ID) {
-			if sleepCtx(idleCtx, 1000*time.Millisecond) {
-				return
-			}
-			continue // 任务超时收尾中:不再领新意图(在跑的自行收尾,协调器等其 drain)
-		}
-		if isTerminalStatus(e.m.TaskStatus(t.ID)) {
-			if sleepCtx(idleCtx, 1000*time.Millisecond) {
-				return
-			}
-			continue // 任务已终态(done/failed/timeout):停止领取遗留意图,别在完成后空跑 frontier
-		}
+
 		if !e.beginTaskOperation(t.ID) {
 			return
 		}
 		// A resize and the next claim share the pool lock. Once retirement is
 		// requested this loop cannot claim again; execution keeps the task context.
-		control.pool.mu.Lock()
+		control.pool.mu.RLock()
 		var intent *db.Node
-		if idleCtx.Err() == nil {
-			intent = e.claimNext(t, name)
+		if idleCtx.Err() == nil && !e.IsPaused(t.ID) && !e.isSettling(t.ID) && !isTerminalStatus(e.m.TaskStatus(t.ID)) {
+			intent = e.claimNext(idleCtx, t, name)
 		}
-		control.pool.mu.Unlock()
+		control.pool.mu.RUnlock()
 		if intent != nil {
 			log.Printf("[worker %s] task %s 领取意图 #%d", name, t.ID, intent.ID)
 			e.runIntent(ctx, t, name, worker, intent, "", "")
 		}
 		e.decInflight(t.ID)
-		if intent == nil && sleepCtx(idleCtx, 800*time.Millisecond) {
-			return
+		if intent == nil {
+			select {
+			case <-idleCtx.Done():
+				return
+			case <-wake:
+			case <-readiness.C:
+			}
 		}
 	}
 }
@@ -1383,12 +1395,18 @@ func sleepCtx(ctx context.Context, d time.Duration) (done bool) {
 	}
 }
 
-func (e *Engine) claimNext(t *Task, name string) *db.Node {
-	fr, _ := t.Store.Frontier(20)
-	for _, in := range fr {
-		if ok, _ := t.Store.ClaimIntent(in.ID, name); ok {
-			return in
+// workerClaimTimeout bounds database waits while a claim holds the pool read lock.
+const workerClaimTimeout = 5 * time.Second
+
+func (e *Engine) claimNext(ctx context.Context, t *Task, name string) *db.Node {
+	claimCtx, cancel := context.WithTimeout(ctx, workerClaimTimeout)
+	defer cancel()
+	intent, err := t.Store.ClaimNextIntentContext(claimCtx, name)
+	if err != nil {
+		if ctx.Err() == nil {
+			log.Printf("[worker %s] task %s claim next intent failed: %v", name, t.ID, err)
 		}
+		return nil
 	}
-	return nil
+	return intent
 }

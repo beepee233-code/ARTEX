@@ -2,6 +2,7 @@ package db
 
 import (
 	"bytes"
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -1167,6 +1168,40 @@ func (s *ExplorationStore) HasOpenGoal() (bool, error) {
 	err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM exploration_nodes
 WHERE exploration_id=$1 AND kind='goal' AND state='open')`, s.expID).Scan(&exists)
 	return exists, err
+}
+
+// ClaimNextIntent atomically claims the highest-priority open intent and returns
+// the claimed node. FOR UPDATE SKIP LOCKED lets concurrent task workers pick
+// different intents without first reading the same frontier page and racing on a
+// second UPDATE round trip.
+func (s *ExplorationStore) ClaimNextIntent(owner string) (*Node, error) {
+	return s.ClaimNextIntentContext(context.Background(), owner)
+}
+
+// ClaimNextIntentContext is the cancellable form used by live workers. A worker
+// retiring or a task being deleted must be able to stop waiting on PostgreSQL
+// instead of holding the pool read lock until the database responds.
+func (s *ExplorationStore) ClaimNextIntentContext(ctx context.Context, owner string) (*Node, error) {
+	row := s.db.QueryRowContext(ctx, `
+WITH next_intent AS (
+	SELECT id FROM exploration_nodes
+	WHERE exploration_id=$1 AND kind='intent' AND state='open'
+	ORDER BY priority DESC, id ASC
+	FOR UPDATE SKIP LOCKED
+	LIMIT 1
+)
+UPDATE exploration_nodes
+SET state='running', owner=$2
+WHERE id=(SELECT id FROM next_intent)
+  AND exploration_id=$1
+  AND kind='intent'
+  AND state='open'
+RETURNING `+nodeCols, s.expID, owner)
+	n, err := scanNode(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return n, err
 }
 
 // ClaimIntent atomically moves an open intent to running. Returns true if claimed.

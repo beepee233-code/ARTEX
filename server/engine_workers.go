@@ -9,7 +9,7 @@ import (
 // taskWorkerPool owns the desired plan and all live loops, including retirees.
 // A slot name is never reused until its previous loop has fully settled its work.
 type taskWorkerPool struct {
-	mu      sync.Mutex
+	mu      sync.RWMutex
 	runtime *taskRuntime
 	task    *Task
 	loops   map[string]*workerSlotRuntime
@@ -84,8 +84,8 @@ func (e *Engine) ReconcileDefaultWorkers() {
 func (e *Engine) WorkerCounts(t *Task) (actual, target int) {
 	if value, ok := e.workerPools.Load(t.ID); ok {
 		pool := value.(*taskWorkerPool)
-		pool.mu.Lock()
-		defer pool.mu.Unlock()
+		pool.mu.RLock()
+		defer pool.mu.RUnlock()
 		return len(pool.loops), len(pool.desired)
 	}
 	return 0, len(e.desiredWorkerSlots(t))

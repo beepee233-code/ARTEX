@@ -42,6 +42,27 @@ func (*resizingProvider) Stream(context.Context, llm.CompletionRequest) iter.Seq
 	panic("resizing fixture uses non-streaming calls")
 }
 
+func TestTaskNotifyBroadcastsToAllWorkers(t *testing.T) {
+	task := &Task{notify: make(chan struct{}, 1), workerNotify: make(chan struct{})}
+	first := task.workerWakeChannel()
+	second := task.workerWakeChannel()
+	if first != second {
+		t.Fatal("workers did not share the current wake channel")
+	}
+
+	task.Notify()
+	for i, wake := range []<-chan struct{}{first, second} {
+		select {
+		case <-wake:
+		default:
+			t.Fatalf("worker %d was not woken by broadcast", i+1)
+		}
+	}
+	if next := task.workerWakeChannel(); next == first {
+		t.Fatal("notification reused a closed worker wake channel")
+	}
+}
+
 func waitWorkerCondition(t *testing.T, condition func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
@@ -250,5 +271,69 @@ func TestWorkerHotResizeTaskOverrideAndGlobalDefault(t *testing.T) {
 	restored := taskFromPG(persisted, override.Store, m.interceptor)
 	if slots, err := workerSlotsForTask(restored, m.WorkerPools(), m.Workers()); err != nil || len(slots) != 1 {
 		t.Fatalf("restored task lost concurrency policy: slots=%v err=%v", slots, err)
+	}
+}
+
+// A notification can arrive while a worker is checking its provider, before it
+// enters select. That notification must still be observed without the ticker.
+func TestWorkerLoopObservesNotifyDuringReadinessCheck(t *testing.T) {
+	task := &Task{ID: "wake-fixture"}
+	e := NewEngine(&Manager{})
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	checkedAgain := make(chan struct{})
+	checks := 0
+	e.SetAuthoritativeAgentResolver(func(*Task) (*agent.Planner, *agent.Worker) {
+		checks++
+		if checks == 1 {
+			task.Notify()
+		} else if checks == 2 {
+			close(checkedAgain)
+			cancel()
+		}
+		return nil, nil
+	})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		e.workerLoop(ctx, task, WorkerSlot{Name: "work#1"}, &workerSlotRuntime{idleCtx: ctx})
+	}()
+	defer func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Error("worker did not stop after cancellation")
+		}
+	}()
+	select {
+	case <-checkedAgain:
+	case <-time.After(time.Second):
+		t.Fatal("notification during readiness check was lost until the polling tick")
+	}
+}
+
+func TestTaskNotifyConcurrentSubscribers(t *testing.T) {
+	task := &Task{}
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Go(func() {
+			for range 100 {
+				wake := task.workerWakeChannel()
+				task.Notify()
+				select {
+				case <-wake:
+				default:
+					t.Error("subscriber missed its notification")
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
+	select {
+	case <-task.workerWakeChannel():
+		t.Fatal("current worker channel is already closed")
+	default:
 	}
 }
