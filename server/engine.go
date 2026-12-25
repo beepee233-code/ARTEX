@@ -114,6 +114,7 @@ type Engine struct {
 	// waits for all goroutines, then releases every task-level Engine reference.
 	runtimeMu   sync.Mutex
 	runtimes    map[string]*taskRuntime
+	draining    map[string][]*taskRuntime
 	workerPools sync.Map // taskID -> *taskWorkerPool; each pool serializes claims with resizing
 
 	// per-task execution context: each planner.Plan / worker.Execute runs under it,
@@ -170,6 +171,12 @@ type taskRuntime struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
+	active atomic.Int64
+}
+
+func (rt *taskRuntime) add(count int) {
+	rt.active.Add(int64(count))
+	rt.wg.Add(count)
 }
 
 type workExecution struct {
@@ -244,21 +251,125 @@ func (e *Engine) IsDeleting(taskID string) bool {
 func (e *Engine) registerTaskRoutines(parent context.Context, taskID string, count int) *taskRuntime {
 	e.runtimeMu.Lock()
 	defer e.runtimeMu.Unlock()
+	return e.registerTaskRoutinesLocked(parent, taskID, count)
+}
+
+func (e *Engine) registerTaskRoutinesLocked(parent context.Context, taskID string, count int) *taskRuntime {
+	if e.runtimes == nil {
+		e.runtimes = map[string]*taskRuntime{}
+	}
 	rt := e.runtimes[taskID]
-	if rt == nil {
+	if rt == nil || rt.ctx.Err() != nil {
+		if rt != nil {
+			e.trackDrainingLocked(taskID, rt)
+		}
 		ctx, cancel := context.WithCancel(parent)
 		rt = &taskRuntime{ctx: ctx, cancel: cancel}
 		e.runtimes[taskID] = rt
 	}
-	rt.wg.Add(count)
+	rt.add(count)
 	return rt
 }
 
-func runTaskRoutine(rt *taskRuntime, fn func(context.Context)) {
+func (e *Engine) trackDrainingLocked(taskID string, rt *taskRuntime) {
+	if rt == nil || rt.active.Load() == 0 {
+		return
+	}
+	if e.draining == nil {
+		e.draining = map[string][]*taskRuntime{}
+	}
+	e.draining[taskID] = append(e.draining[taskID], rt)
+}
+
+func (e *Engine) pruneDrainingLocked(taskID string, rt *taskRuntime) {
+	list := e.draining[taskID]
+	if len(list) == 0 {
+		return
+	}
+	kept := list[:0]
+	for _, item := range list {
+		if item != rt {
+			kept = append(kept, item)
+		}
+	}
+	if len(kept) == 0 {
+		delete(e.draining, taskID)
+		return
+	}
+	e.draining[taskID] = kept
+}
+
+func (e *Engine) runTaskRoutine(taskID string, rt *taskRuntime, fn func(context.Context)) {
 	go func() {
-		defer rt.wg.Done()
+		defer func() {
+			e.runtimeMu.Lock()
+			if rt.active.Add(-1) == 0 {
+				e.pruneDrainingLocked(taskID, rt)
+			}
+			rt.wg.Done()
+			e.runtimeMu.Unlock()
+		}()
 		fn(rt.ctx)
 	}()
+}
+
+func (e *Engine) taskStatus(t *Task) string {
+	if t == nil {
+		return ""
+	}
+	if e.m != nil {
+		if st := e.m.TaskStatus(t.ID); st != "" {
+			return st
+		}
+	}
+	return t.lifecycleSnapshot().Status
+}
+
+// onTaskTerminal stops long-lived runtime loops after a task commits a terminal
+// status (done/failed/timeout) without installing the delete barrier or removing
+// sandbox state. Reviving/reopening the task later via Run creates a fresh runtime.
+func (e *Engine) onTaskTerminal(taskID, status string) {
+	e.stopTerminalTaskLoops(taskID, status)
+}
+
+// StopTaskLoops stops planner/worker/coordinator loops for a terminal task so no
+// idle goroutines remain alive after completion. It does not block on wg.Wait
+// because it may be invoked from inside one of those loops.
+func (e *Engine) StopTaskLoops(taskID string) {
+	e.stopTerminalTaskLoops(taskID, "")
+}
+
+func (e *Engine) stopTerminalTaskLoops(taskID, status string) {
+	e.deleteMu.RLock()
+	defer e.deleteMu.RUnlock()
+
+	e.runtimeMu.Lock()
+	if e.m != nil {
+		if current := e.m.TaskStatus(taskID); current != "" && !isTerminalStatus(current) {
+			e.runtimeMu.Unlock()
+			return
+		}
+	}
+	e.started.Delete(taskID)
+	val, hasPool := e.workerPools.LoadAndDelete(taskID)
+	if status == "done" {
+		e.cancelExec(taskID, agent.AbortGoalMet)
+	}
+	rt := e.runtimes[taskID]
+	if rt != nil {
+		rt.cancel()
+	}
+	e.runtimeMu.Unlock()
+
+	if hasPool {
+		pool := val.(*taskWorkerPool)
+		pool.mu.Lock()
+		pool.desired = nil
+		for _, loop := range pool.loops {
+			loop.retire()
+		}
+		pool.mu.Unlock()
+	}
 }
 
 // StopTask permanently stops every long-lived goroutine and removes all Engine
@@ -272,12 +383,18 @@ func (e *Engine) StopTask(taskID string) {
 	e.cancelExec(taskID, agent.AbortTaskDeleted)
 	e.runtimeMu.Lock()
 	rt := e.runtimes[taskID]
+	var waitList []*taskRuntime
 	if rt != nil {
 		rt.cancel()
+		waitList = append(waitList, rt)
+	}
+	for _, old := range e.draining[taskID] {
+		old.cancel()
+		waitList = append(waitList, old)
 	}
 	e.runtimeMu.Unlock()
-	if rt != nil {
-		rt.wg.Wait()
+	for _, item := range waitList {
+		item.wg.Wait()
 	}
 
 	e.execMu.Lock()
@@ -292,6 +409,7 @@ func (e *Engine) StopTask(taskID string) {
 	if e.runtimes[taskID] == rt {
 		delete(e.runtimes, taskID)
 	}
+	delete(e.draining, taskID)
 	e.runtimeMu.Unlock()
 
 	e.started.Delete(taskID)
@@ -427,9 +545,10 @@ func NewEngine(m *Manager) *Engine {
 	e := &Engine{m: m, debounce: 800 * time.Millisecond, bc: NewBroadcaster(),
 		execCancel: map[string]context.CancelCauseFunc{}, execCtx: map[string]context.Context{},
 		work: map[int64]*workExecution{}, steerBox: map[int64][]string{},
-		runtimes: map[string]*taskRuntime{}}
+		runtimes: map[string]*taskRuntime{}, draining: map[string][]*taskRuntime{}}
 	if m != nil {
 		m.SetWorkerConfigChangedCallback(e.ReconcileDefaultWorkers)
+		m.SetTaskTerminalCallback(e.onTaskTerminal)
 	}
 	return e
 }
@@ -816,24 +935,36 @@ func (e *Engine) ReadyFor(t *Task) bool {
 
 // Run starts the planner loop + N worker loops for a task. The loops always run
 // but no-op until an LLM is configured (so a task created while idle picks up
-// automatically once LLM is set from the UI).
+// automatically once LLM is set from the UI). Terminal tasks are never started;
+// reopen/revive paths must transition status out of terminal before calling Run.
 func (e *Engine) Run(ctx context.Context, t *Task) {
+	if t == nil {
+		return
+	}
 	e.deleteMu.RLock()
 	if e.IsDeleting(t.ID) {
 		e.deleteMu.RUnlock()
 		return
 	}
+	e.runtimeMu.Lock()
+	if isTerminalStatus(e.taskStatus(t)) {
+		e.runtimeMu.Unlock()
+		e.deleteMu.RUnlock()
+		return
+	}
 	if _, loaded := e.started.LoadOrStore(t.ID, true); loaded {
+		e.runtimeMu.Unlock()
 		e.deleteMu.RUnlock()
 		t.Notify() // already running — just nudge a planning round
 		return
 	}
-	rt := e.registerTaskRoutines(ctx, t.ID, 1)
+	rt := e.registerTaskRoutinesLocked(ctx, t.ID, 1)
 	pool := &taskWorkerPool{runtime: rt, task: t, loops: make(map[string]*workerSlotRuntime)}
 	e.workerPools.Store(t.ID, pool)
+	e.runtimeMu.Unlock()
 	e.deleteMu.RUnlock()
 	e.touch(t.ID)
-	runTaskRoutine(rt, func(loopCtx context.Context) { e.plannerLoop(loopCtx, t) })
+	e.runTaskRoutine(t.ID, rt, func(loopCtx context.Context) { e.plannerLoop(loopCtx, t) })
 	e.ReconcileWorkers(t)
 	e.startDeadlineCoordinator(ctx, t) // 任务级超时定时器(仅 timeout>0;去重)
 	// 仅在「完全没有活动意图(open+running)」时才 kick 首轮规划。带种子意图的任务:种子已
@@ -903,31 +1034,33 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 	drain:
 		for {
 			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
 			case <-t.notify:
 			case <-timer.C:
 				break drain
 			}
 		}
-		planner, _ := e.snapshotFor(t)
-		if planner == nil {
-			return // idle until LLM configured
-		}
-		if e.IsPaused(t.ID) {
-			return // user-paused: don't plan
-		}
 		if e.IsDeleting(t.ID) {
 			return
 		}
-		// terminal task (goals all met → done, or failed): the run is over. A
-		// resume/nudge — e.g. auto-resume of the active task on restart — must NOT
-		// re-plan (it would burn an LLM round and re-confirm a settled result).
-		if isTerminalStatus(t.lifecycleSnapshot().Status) {
+		// terminal task (goals all met → done, or failed): stop runtime loops cleanly.
+		if isTerminalStatus(e.taskStatus(t)) {
+			e.StopTaskLoops(t.ID)
 			return
+		}
+		if e.IsPaused(t.ID) {
+			return // user-paused: don't plan
 		}
 		// 任务级超时收尾中:丢弃普通唤醒——worker 收尾写回、Resume 的 Notify 都不再
 		// 触发常规规划轮;终局那一轮由协调器(settleTask)直接驱动,不走这里。
 		if e.isSettling(t.ID) {
 			return
+		}
+		planner, _ := e.snapshotFor(t)
+		if planner == nil {
+			return // idle until LLM configured
 		}
 		// goalless（人工直投）分支：任务已无 open 目标时 planner 不跑——跑了会重判
 		// met→cancelExec 杀掉用户经主 agent 直投的意图。是否结束改由 frontier 决定：
@@ -1006,6 +1139,13 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 	}
 
 	for {
+		if ctx.Err() != nil {
+			return
+		}
+		if isTerminalStatus(e.taskStatus(t)) {
+			e.StopTaskLoops(t.ID)
+			return
+		}
 		select {
 		case <-ctx.Done():
 			return
@@ -1014,6 +1154,13 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		case <-heartbeat.C:
 			// 周期兜底:死锁兜底 + 唤醒去监督飞行中的 worker(steer/kill) + 周期复查。
 			runRound("heartbeat")
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		if isTerminalStatus(e.taskStatus(t)) {
+			e.StopTaskLoops(t.ID)
+			return
 		}
 		// 每次唤醒(边沿或心跳)后重臂心跳:任意规划触发都重算这段静置计时。
 		resetPlannerTimer(heartbeat, interval)
@@ -1039,7 +1186,11 @@ func (e *Engine) workerLoop(ctx context.Context, t *Task, slot WorkerSlot, contr
 		if e.IsDeleting(t.ID) {
 			return
 		}
-		if e.IsPaused(t.ID) || e.isSettling(t.ID) || isTerminalStatus(e.m.TaskStatus(t.ID)) {
+		if isTerminalStatus(e.taskStatus(t)) {
+			e.StopTaskLoops(t.ID)
+			return
+		}
+		if e.IsPaused(t.ID) || e.isSettling(t.ID) {
 			select {
 			case <-idleCtx.Done():
 				return
