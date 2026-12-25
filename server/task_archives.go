@@ -15,6 +15,7 @@ import (
 
 	"github.com/Autumn-27/artex/agent"
 	pgdb "github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/internal/archivespace"
 	"github.com/Autumn-27/artex/traffic"
 )
 
@@ -141,6 +142,14 @@ func (s *Server) archiveTask(job *pgdb.TaskArchive) (runErr error) {
 	if task == nil {
 		return pgdb.ErrTaskArchiveNotFound
 	}
+	// Check the archive filesystem before moving any workspace files.
+	root := taskArchiveRoot(s.m.dir)
+	if err := os.MkdirAll(root, archiveDirMode); err != nil {
+		return err
+	}
+	if _, err := archivespace.New(root); err != nil {
+		return err
+	}
 	_ = s.m.pg.UpdateTaskArchiveProgress(job.ID, "stage_files", 10)
 	fileStage, err := stageTaskArchiveFiles(s.m.dir, job.ID, taskID, task.ExplorationID)
 	if err != nil {
@@ -155,12 +164,16 @@ func (s *Server) archiveTask(job *pgdb.TaskArchive) (runErr error) {
 	if err := os.MkdirAll(filepath.Dir(streamPath), archiveDirMode); err != nil {
 		return err
 	}
+	streamBudget, err := archivespace.New(filepath.Dir(streamPath))
+	if err != nil {
+		return err
+	}
 	streamFile, err := os.OpenFile(streamPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, archiveFileMode)
 	if err != nil {
 		return err
 	}
 	_ = s.m.pg.UpdateTaskArchiveProgress(job.ID, "snapshot_database", 20)
-	snapshot, snapshotErr := s.m.pg.SnapshotTaskArchiveWithLLMRecords(job.TaskID, streamFile)
+	snapshot, snapshotErr := s.m.pg.SnapshotTaskArchiveWithLLMRecords(job.TaskID, streamBudget.Writer(streamFile))
 	var syncErr error
 	if snapshotErr == nil {
 		syncErr = streamFile.Sync()
@@ -256,6 +269,11 @@ func (s *Server) restoreTaskArchive(job *pgdb.TaskArchive) (runErr error) {
 		s.loadRestoredTask(job.TaskID)
 		return nil
 	}
+	// A recovered job may already have consumed its package. The committed
+	// restore branch above must run before this check.
+	if err := checkLocalArchive(s.m.dir, job); err != nil {
+		return err
+	}
 	_ = s.m.pg.UpdateTaskArchiveProgress(job.ID, "verify_package", 10)
 	restoreParent := filepath.Join(taskArchiveRoot(s.m.dir), ".restore")
 	if err := os.MkdirAll(restoreParent, archiveDirMode); err != nil {
@@ -266,6 +284,15 @@ func (s *Server) restoreTaskArchive(job *pgdb.TaskArchive) (runErr error) {
 		return err
 	}
 	defer func() { _ = os.RemoveAll(extracted) }()
+	budget, err := archivespace.New(extracted)
+	if err != nil {
+		return err
+	}
+	if job.OriginalSize > 0 {
+		if err := budget.Check(uint64(job.OriginalSize)); err != nil {
+			return err
+		}
+	}
 	if err := extractTaskArchivePackage(job.ArchivePath, job.SHA256, extracted); err != nil {
 		return err
 	}
@@ -443,6 +470,9 @@ func (s *Server) listTaskArchives(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	for i := range result.Items {
+		s.describeLocalArchive(&result.Items[i])
+	}
 	writeJSON(w, 200, result)
 }
 
@@ -461,6 +491,7 @@ func (s *Server) getTaskArchive(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "归档不存在")
 		return
 	}
+	s.describeLocalArchive(item)
 	writeJSON(w, 200, item)
 }
 
@@ -486,7 +517,7 @@ func (s *Server) queueTaskArchiveRestore(w http.ResponseWriter, r *http.Request)
 		writeErr(w, 400, "归档 id 无效")
 		return
 	}
-	item, err := s.m.pg.QueueTaskArchiveRestore(id)
+	item, err := s.queueLocalRestore(id)
 	if err != nil {
 		writeArchiveError(w, err)
 		return
@@ -566,7 +597,7 @@ func (s *Server) queueTaskArchiveActionBatch(w http.ResponseWriter, r *http.Requ
 	for _, id := range ids {
 		var archive *pgdb.TaskArchive
 		if action == "restore" {
-			archive, err = s.m.pg.QueueTaskArchiveRestore(id)
+			archive, err = s.queueLocalRestore(id)
 		} else {
 			archive, err = s.m.pg.QueueTaskArchiveDelete(id)
 		}
@@ -717,7 +748,7 @@ func writeArchiveError(w http.ResponseWriter, err error) {
 	status := http.StatusConflict
 	if errors.Is(err, pgdb.ErrTaskArchiveNotFound) {
 		status = http.StatusNotFound
-	} else if !errors.Is(err, pgdb.ErrTaskArchiveIneligible) &&
+	} else if !errors.Is(err, errLocalArchive) && !errors.Is(err, pgdb.ErrTaskArchiveIneligible) &&
 		!errors.Is(err, pgdb.ErrTaskArchiveQueued) &&
 		!errors.Is(err, pgdb.ErrTaskArchiveDependent) &&
 		!errors.Is(err, pgdb.ErrTaskArchiveState) &&

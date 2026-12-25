@@ -2032,6 +2032,11 @@ function ArchiveDeleteDialog({
   );
 }
 
+function canRestoreArchive(archive: TaskArchive) {
+  if (archive.state === "restore_failed") return true; // Can retry post-commit cleanup without the package.
+  return archive.state === "ready" && (!archive.local_package || archive.local_package === "present");
+}
+
 function TaskArchivesPanel({ onChanged }: { onChanged: () => void }) {
   const { t: translate, liveT, i18n } = useLiveTranslation();
   const [archives, setArchives] = React.useState<TaskArchive[]>([]);
@@ -2091,9 +2096,7 @@ function TaskArchivesPanel({ onChanged }: { onChanged: () => void }) {
     () => archives.filter((archive) => selected.has(archive.id)),
     [archives, selected],
   );
-  const restorable = selectedArchives.filter(
-    (archive) => archive.state === "ready" || archive.state === "restore_failed",
-  );
+  const restorable = selectedArchives.filter(canRestoreArchive);
   const deletable = selectedArchives.filter(
     (archive) => archive.state === "ready" || archive.state === "delete_failed",
   );
@@ -2283,7 +2286,7 @@ function TaskArchivesPanel({ onChanged }: { onChanged: () => void }) {
             <TableBody>
               {archives.map((archive) => {
                 const processing = ARCHIVE_PROCESSING_STATES.has(archive.state);
-                const canRestore = archive.state === "ready" || archive.state === "restore_failed";
+                const canRestore = canRestoreArchive(archive);
                 const canDelete = archive.state === "ready" || archive.state === "delete_failed";
                 return (
                   <TableRow key={archive.id} data-state={selected.has(archive.id) ? "selected" : undefined}>
@@ -2333,6 +2336,18 @@ function TaskArchivesPanel({ onChanged }: { onChanged: () => void }) {
                     <TableCell>
                       <div className="flex min-w-0 flex-col gap-1.5">
                         <ArchiveStateBadge state={archive.state} />
+                        {archive.local_package && (
+                          <span
+                            className={cn(
+                              "max-w-64 whitespace-normal text-xs",
+                              archive.local_package === "present"
+                                ? "text-muted-foreground"
+                                : "text-amber-700 dark:text-amber-400",
+                            )}
+                          >
+                            {translate(`taskUI.localPackage.${archive.local_package}`)}
+                          </span>
+                        )}
                         {processing && <Progress value={archive.progress} />}
                         {archive.error && (
                           <p className="text-destructive text-xs [overflow-wrap:anywhere]">

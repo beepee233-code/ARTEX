@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"github.com/Autumn-27/artex/internal/archivespace"
 )
 
 // ArchiveSnapshot is the portable traffic subset embedded in one task archive.
@@ -102,6 +104,10 @@ FROM exchange_bodies WHERE id=?`, item.ID).Scan(&item.ReqHead, &item.ReqBody, &r
 	if err := rows.Err(); err != nil {
 		return 0, err
 	}
+	budget, err := archivespace.New(dir)
+	if err != nil {
+		return 0, err
+	}
 	for hash := range blobs {
 		source, err := t.blobPath(hash)
 		if err != nil {
@@ -109,6 +115,9 @@ FROM exchange_bodies WHERE id=?`, item.ID).Scan(&item.ReqHead, &item.ReqBody, &r
 		}
 		data, err := os.ReadFile(source)
 		if err != nil {
+			return 0, err
+		}
+		if err := budget.Check(uint64(len(data))); err != nil {
 			return 0, err
 		}
 		if err := os.WriteFile(filepath.Join(dir, "blobs", hash+".bin"), data, 0o600); err != nil {
@@ -119,6 +128,9 @@ FROM exchange_bodies WHERE id=?`, item.ID).Scan(&item.ReqHead, &item.ReqBody, &r
 	sort.Strings(snapshot.Blobs)
 	raw, err := json.Marshal(snapshot)
 	if err != nil {
+		return 0, err
+	}
+	if err := budget.Check(uint64(len(raw))); err != nil {
 		return 0, err
 	}
 	if err := os.WriteFile(filepath.Join(dir, "traffic.json"), raw, 0o600); err != nil {

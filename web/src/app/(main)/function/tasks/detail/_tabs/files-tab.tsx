@@ -28,7 +28,8 @@ import type { Task, TaskFileEntry, TaskFileListing, WorkspaceFile } from "@/lib/
 function fileSize(n: number) {
   if (n < 1024) return `${n} B`;
   if (n < 1024 ** 2) return `${(n / 1024).toFixed(1)} KiB`;
-  return `${(n / 1024 ** 2).toFixed(1)} MiB`;
+  if (n < 1024 ** 3) return `${(n / 1024 ** 2).toFixed(1)} MiB`;
+  return `${(n / 1024 ** 3).toFixed(2)} GiB`;
 }
 const isImage = (path: string) => /\.(png|jpe?g|webp|gif)$/i.test(path);
 
@@ -44,7 +45,8 @@ export function FilesTab({ task, active }: { task: Task; active: boolean }) {
   const [loading, setLoading] = React.useState(false);
   const [error, setError] = React.useState("");
   const [preview, setPreview] = React.useState<{ path: string; file?: WorkspaceFile; error?: string } | null>(null);
-  const generation = React.useRef(0);
+  const current = React.useRef<AbortController | null>(null);
+  const [missing, setMissing] = React.useState(true);
   const previewGeneration = React.useRef(0);
 
   const message = React.useCallback(
@@ -56,46 +58,62 @@ export function FilesTab({ task, active }: { task: Task; active: boolean }) {
   );
 
   const refresh = React.useCallback(async () => {
-    const seq = ++generation.current;
+    if (current.current) return;
+    const request = new AbortController();
+    current.current = request;
+    const { signal } = request;
     setLoading(true);
     try {
-      const [all, ...dirs] = await Promise.all([
-        api.taskFilesAll(task.id),
-        ...["", ...expanded].map(async (path) => {
+      // /files/all walks the entire workspace. Only an explicit visit or refresh
+      // of the recent view should pay that cost, never a tree expansion or timer.
+      if (mode === "recent") {
+        const all = await api.taskFilesAll(task.id, signal);
+        if (signal.aborted) return;
+        setSummary(all);
+        setMissing(all.missing);
+        setError("");
+        return;
+      }
+      const dirs = await Promise.all(
+        ["", ...expanded].map(async (path) => {
           try {
-            return { path, result: await api.taskFiles(task.id, path) };
+            return { path, result: await api.taskFiles(task.id, path, signal) };
           } catch (err) {
             if (path === "") throw err;
             return { path, result: null };
           }
         }),
-      ]);
-      if (generation.current !== seq) return;
-      setSummary(all);
+      );
+      if (signal.aborted) return;
+      setMissing(dirs[0].result?.missing ?? true);
       setListings(Object.fromEntries(dirs.filter((d) => d.result).map((d) => [d.path, d.result?.entries ?? []])));
       setError(dirs.some((d) => !d.result) ? liveUI("taskFiles.pathGone") : "");
     } catch (err) {
-      if (generation.current === seq) setError(message(err));
+      if (!signal.aborted) setError(message(err));
     } finally {
-      if (generation.current === seq) setLoading(false);
+      if (current.current === request) {
+        current.current = null;
+        setLoading(false);
+      }
     }
-  }, [task.id, expanded, liveUI, message]);
+  }, [task.id, mode, expanded, liveUI, message]);
 
   React.useEffect(() => {
     if (!active) return;
     void refresh();
     return () => {
-      generation.current++;
+      current.current?.abort();
+      current.current = null;
     };
   }, [active, refresh]);
 
   React.useEffect(() => {
-    if (!active || task.status !== "running" || task.paused) return;
+    if (!active || mode !== "tree" || task.status !== "running" || task.paused) return;
     const timer = setInterval(() => {
       if (document.visibilityState === "visible") void refresh();
     }, 5000);
     return () => clearInterval(timer);
-  }, [active, task.status, task.paused, refresh]);
+  }, [active, mode, task.status, task.paused, refresh]);
 
   const openPreview = React.useCallback(
     async (path: string) => {
@@ -173,13 +191,21 @@ export function FilesTab({ task, active }: { task: Task; active: boolean }) {
           {ui("taskFiles.recent")}
         </Button>
         <span className="mr-auto text-muted-foreground text-sm">
-          {summary && ui("taskFiles.summary", { count: summary.total, size: fileSize(summary.size) })}
+          {mode === "tree" ? (
+            ui("taskFiles.scanHelp")
+          ) : (
+            <>
+              {summary && ui("taskFiles.summary", { count: summary.total, size: fileSize(summary.size) })}
+              {summary && " · "}
+              {loading ? ui("taskFiles.loading") : ui("taskFiles.manual")}
+            </>
+          )}
         </span>
         <Button variant="outline" disabled={loading} onClick={() => void refresh()}>
           <RefreshCwIcon />
           {ui("taskFiles.refresh")}
         </Button>
-        <Button variant="outline" disabled={summary?.missing ?? true} onClick={() => download("", true)}>
+        <Button variant="outline" disabled={missing} onClick={() => download("", true)}>
           <DownloadIcon />
           {ui("taskFiles.archiveAll")}
         </Button>

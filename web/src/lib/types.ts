@@ -146,6 +146,7 @@ export interface TaskArchive {
   id: number;
   task_id: number;
   state: TaskArchiveState;
+  local_package?: "present" | "missing" | "size_mismatch" | "unavailable";
   phase: string;
   progress: number;
   error?: string;

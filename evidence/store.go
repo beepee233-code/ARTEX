@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/internal/archivespace"
 	"github.com/Autumn-27/artex/traffic"
 )
 
@@ -269,6 +270,16 @@ func (s *Store) CopySnapshots(ctx context.Context, snapshots []db.TrafficEvidenc
 }
 
 func (s *Store) copySnapshots(snapshots []db.TrafficEvidenceSnapshot, dest string) error {
+	if len(snapshots) == 0 {
+		return nil
+	}
+	if err := os.MkdirAll(dest, 0o700); err != nil {
+		return err
+	}
+	budget, err := archivespace.New(dest)
+	if err != nil {
+		return err
+	}
 	for _, v := range snapshots {
 		for _, side := range []string{"request", "response"} {
 			if err := func() error {
@@ -295,7 +306,7 @@ func (s *Store) copySnapshots(snapshots []db.TrafficEvidenceSnapshot, dest strin
 				if err != nil {
 					return err
 				}
-				_, copyErr := io.Copy(out, f)
+				_, copyErr := io.Copy(budget.Writer(out), f)
 				syncErr := out.Sync()
 				closeErr := out.Close()
 				return errors.Join(copyErr, syncErr, closeErr)

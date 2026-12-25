@@ -16,6 +16,7 @@ import (
 	"strings"
 
 	pgdb "github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/internal/archivespace"
 	"github.com/klauspost/compress/zstd"
 )
 
@@ -526,6 +527,10 @@ func writeTaskArchivePackage(path, payloadDir string, snapshot *pgdb.TaskArchive
 	if err = os.MkdirAll(filepath.Dir(path), archiveDirMode); err != nil {
 		return 0, 0, "", err
 	}
+	manifestBudget, err := archivespace.New(payloadDir)
+	if err != nil {
+		return 0, 0, "", err
+	}
 	manifestFile, err := os.OpenFile(
 		filepath.Join(payloadDir, "manifest.json"),
 		os.O_CREATE|os.O_TRUNC|os.O_WRONLY,
@@ -534,12 +539,16 @@ func writeTaskArchivePackage(path, payloadDir string, snapshot *pgdb.TaskArchive
 	if err != nil {
 		return 0, 0, "", err
 	}
-	encodeErr := json.NewEncoder(manifestFile).Encode(snapshot)
+	encodeErr := json.NewEncoder(manifestBudget.Writer(manifestFile)).Encode(snapshot)
 	var syncErr error
 	if encodeErr == nil {
 		syncErr = manifestFile.Sync()
 	}
 	if err := errors.Join(encodeErr, syncErr, manifestFile.Close()); err != nil {
+		return 0, 0, "", err
+	}
+	budget, err := archivespace.New(filepath.Dir(path))
+	if err != nil {
 		return 0, 0, "", err
 	}
 	temporary := path + ".partial"
@@ -556,7 +565,7 @@ func writeTaskArchivePackage(path, payloadDir string, snapshot *pgdb.TaskArchive
 		}
 	}()
 	hasher := sha256.New()
-	multi := io.MultiWriter(file, hasher)
+	multi := io.MultiWriter(budget.Writer(file), hasher)
 	encoder, err := zstd.NewWriter(multi,
 		zstd.WithEncoderLevel(zstd.EncoderLevelFromZstd(10)),
 		zstd.WithEncoderCRC(true),
@@ -565,6 +574,7 @@ func writeTaskArchivePackage(path, payloadDir string, snapshot *pgdb.TaskArchive
 		return 0, 0, "", err
 	}
 	tarWriter := tar.NewWriter(encoder)
+	entries := 0
 	walkErr := filepath.WalkDir(payloadDir, func(current string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
@@ -585,6 +595,11 @@ func writeTaskArchivePackage(path, payloadDir string, snapshot *pgdb.TaskArchive
 			// 文件本身仍会被单独遍历归档。
 			log.Printf("[task-archive] 跳过%s（归档不支持，不影响其它文件）：%s", unsupportedArchiveEntryKind(info.Mode()), filepath.ToSlash(relative))
 			return nil
+		}
+		// Never commit a package that our own extractor must reject.
+		entries++
+		if entries > maxArchiveFiles || (info.Mode().IsRegular() && info.Size() > maxArchiveBytes-originalSize) {
+			return errors.New("归档条目数或原始大小超过还原上限，已取消打包")
 		}
 		header, err := tar.FileInfoHeader(info, "")
 		if err != nil {
@@ -673,12 +688,23 @@ func extractTaskArchivePackage(path, expectedSHA, destination string) error {
 			return err
 		}
 	}
-	return extractTarZst(file, destination, maxArchiveFiles)
+	if err := os.MkdirAll(destination, archiveDirMode); err != nil {
+		return err
+	}
+	budget, err := archivespace.New(destination)
+	if err != nil {
+		return err
+	}
+	return unpackTarZst(file, destination, maxArchiveFiles, budget.Writer)
 }
 
 // extractTarZst unpacks a zstd-compressed tar stream of plain files and
 // directories into destination, refusing entries that would escape it.
 func extractTarZst(input io.Reader, destination string, maxFiles int) error {
+	return unpackTarZst(input, destination, maxFiles, func(w io.Writer) io.Writer { return w })
+}
+
+func unpackTarZst(input io.Reader, destination string, maxFiles int, wrap func(io.Writer) io.Writer) error {
 	decoder, err := zstd.NewReader(input)
 	if err != nil {
 		return err
@@ -724,7 +750,7 @@ func extractTarZst(input io.Reader, destination string, maxFiles int) error {
 			if err != nil {
 				return err
 			}
-			_, copyErr := io.CopyN(output, tarReader, header.Size)
+			_, copyErr := io.CopyN(wrap(output), tarReader, header.Size)
 			closeErr := output.Close()
 			if err := errors.Join(copyErr, closeErr); err != nil {
 				return err
